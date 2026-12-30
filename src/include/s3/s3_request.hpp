@@ -71,7 +71,7 @@ struct S3RequestOperationInfo {
 	bool retry_received_response;
 	bool uses_kms_headers;
 	bool uses_sse_customer_headers;
-	//! S3 accepts x-amz-acl only on the requests that create the object
+	//! The request creates the object. S3 rejects x-amz-acl on UploadPart and CompleteMultipartUpload
 	bool uses_acl_header;
 };
 

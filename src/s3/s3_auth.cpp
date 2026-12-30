@@ -291,6 +291,9 @@ S3AuthParams S3AuthResolver::Resolve(S3AuthConfig config, const string &file_pat
 			throw InvalidInputException("SSE_C_KEY requires both KEY_ID and SECRET for signed S3 requests");
 		}
 	}
+	if (!result.request_options.acl.empty() && !result.provider.SupportsACL()) {
+		throw InvalidInputException("ACL is only supported for S3-compatible endpoints");
+	}
 	return result;
 }
 

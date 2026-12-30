@@ -62,8 +62,7 @@ private:
 		if (name == "key_id" || name == "secret" || name == "http_proxy" || name == "http_proxy_password" ||
 		    name == "http_proxy_username" || name == "extra_http_headers") {
 			secret->secret_map[Identifier(name)] = value;
-		} else if (name == "region" || name == "session_token" || name == "endpoint" || name == "kms_key_id" ||
-		           name == "acl") {
+		} else if (name == "region" || name == "session_token" || name == "endpoint" || name == "kms_key_id") {
 			secret->secret_map[Identifier(name)] = value.ToString();
 		} else if (name == "url_style") {
 			auto url_style = StringUtil::Lower(value.ToString());
@@ -217,7 +216,6 @@ void CreateS3SecretFunctions::SetBaseNamedParams(CreateSecretFunction &function,
 	function.named_parameters["use_ssl"] = LogicalType::BOOLEAN;
 	function.named_parameters["verify_ssl"] = LogicalType::BOOLEAN;
 	function.named_parameters["kms_key_id"] = LogicalType::VARCHAR;
-	function.named_parameters["acl"] = LogicalType::VARCHAR;
 	function.named_parameters["url_compatibility_mode"] = LogicalType::BOOLEAN;
 	function.named_parameters["requester_pays"] = LogicalType::BOOLEAN;
 

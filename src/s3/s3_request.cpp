@@ -152,7 +152,6 @@ private:
 		    {"x-amz-content-sha256", "x-amz-content-sha256"},
 		    {"x-amz-security-token", "x-amz-security-token"},
 		    {"x-amz-request-payer", "x-amz-request-payer"},
-		    {"x-amz-acl", "x-amz-acl"},
 		    {"x-amz-server-side-encryption", "x-amz-server-side-encryption"},
 		    {"x-amz-server-side-encryption-aws-kms-key-id", "x-amz-server-side-encryption-aws-kms-key-id"},
 		    {"x-amz-server-side-encryption-customer-algorithm", "x-amz-server-side-encryption-customer-algorithm"},
@@ -184,8 +183,6 @@ public:
 	                  S3RequestUtil::GetOperationInfo(operation_p).uses_kms_headers),
 	      use_sse_customer(auth_params.GetRequestOptions().sse_customer_key.has_value() &&
 	                       S3RequestUtil::GetOperationInfo(operation_p).uses_sse_customer_headers),
-	      use_acl(!auth_params.GetRequestOptions().acl.empty() &&
-	              S3RequestUtil::GetOperationInfo(operation_p).uses_acl_header),
 	      headers(headers_p) {
 	}
 
@@ -232,9 +229,6 @@ private:
 			headers.Set("x-amz-server-side-encryption-customer-algorithm", "AES256");
 			headers.Set("x-amz-server-side-encryption-customer-key", sse_customer_key.GetKey());
 			headers.Set("x-amz-server-side-encryption-customer-key-md5", sse_customer_key.GetKeyMD5());
-		}
-		if (use_acl) {
-			headers["x-amz-acl"] = request_options.acl;
 		}
 		if (request_options.requester_pays && auth_params.GetProvider().GetType() != S3ProviderType::GCS) {
 			headers.Set("x-amz-request-payer", "requester");
@@ -338,12 +332,15 @@ private:
 	const string content_md5;
 	const bool use_sse_kms;
 	const bool use_sse_customer;
-	const bool use_acl;
 	HTTPHeaders &headers;
 };
 
+static constexpr const char *ACL_HEADER = "x-amz-acl";
+
 static HTTPHeaders CreateConfiguredS3Headers(const HTTPConfiguredHeaders &configured_headers,
-                                             S3ProviderType provider_type) {
+                                             const S3AuthParams &auth_params,
+                                             const S3RequestOperationInfo &operation_info) {
+	auto provider_type = auth_params.GetProvider().GetType();
 	vector<pair<string, string>> sorted_headers;
 	sorted_headers.reserve(configured_headers.extra_headers.size());
 	for (const auto &header : configured_headers.extra_headers) {
@@ -368,10 +365,17 @@ static HTTPHeaders CreateConfiguredS3Headers(const HTTPConfiguredHeaders &config
 			throw InvalidInputException("Configured S3 header \"%s\" conflicts with HTTPFS-owned header \"%s\"",
 			                            header.first, HTTPFSOwnedS3Headers::CanonicalName(header.first, provider_type));
 		}
+		if (!auth_params.GetRequestOptions().acl.empty() && StringUtil::CIEquals(header.first, ACL_HEADER)) {
+			throw InvalidInputException("Configured S3 header \"%s\" conflicts with the ACL option of the secret",
+			                            header.first);
+		}
 	}
 
 	HTTPHeaders result;
 	for (auto &header : sorted_headers) {
+		if (!operation_info.uses_acl_header && StringUtil::CIEquals(header.first, ACL_HEADER)) {
+			continue;
+		}
 		result.InsertIfAbsent(header.first, header.second);
 	}
 	if (!configured_headers.user_agent.empty()) {
@@ -413,7 +417,7 @@ HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const 
 	auto &provider = auth_params.GetProvider();
 	auto &credentials = auth_params.GetCredentials();
 	auto &request_options = auth_params.GetRequestOptions();
-	auto headers = CreateConfiguredS3Headers(configured_headers, provider.GetType());
+	auto headers = CreateConfiguredS3Headers(configured_headers, auth_params, operation_info);
 	VerifyCopySourceAccess(database, auth_params, headers);
 	auto auth_type = provider.GetAuthType(auth_params);
 	// GCS rejects x-goog-if-generation-match on AWS4-HMAC-SHA256 (HMAC key) requests with 400 ExcessHeaderValues.
@@ -423,6 +427,10 @@ HTTPHeaders S3RequestUtil::CreateHeaders(EncryptionUtil &encryption_util, const 
 	}
 	if (provider.GetType() == S3ProviderType::GCS && !request_options.user_project.empty()) {
 		headers.Set("x-goog-user-project", request_options.user_project);
+	}
+	// Set for every authentication type; SigV4 signs it with the other x-amz- headers
+	if (operation_info.uses_acl_header && !request_options.acl.empty()) {
+		headers.Set(ACL_HEADER, request_options.acl);
 	}
 	switch (auth_type) {
 	case S3AuthType::ANONYMOUS: {

@@ -2131,7 +2131,6 @@ TEST_CASE("S3 configured headers are validated before request authentication", "
 		    {"X-AMZ-CONTENT-SHA256", "x-amz-content-sha256"},
 		    {"X-AMZ-SECURITY-TOKEN", "x-amz-security-token"},
 		    {"X-AMZ-REQUEST-PAYER", "x-amz-request-payer"},
-		    {"X-AMZ-ACL", "x-amz-acl"},
 		    {"X-AMZ-SERVER-SIDE-ENCRYPTION", "x-amz-server-side-encryption"},
 		    {"X-AMZ-SERVER-SIDE-ENCRYPTION-AWS-KMS-KEY-ID", "x-amz-server-side-encryption-aws-kms-key-id"},
 		};
@@ -2774,6 +2773,54 @@ TEST_CASE("S3 ACL header is limited to operations that create the object", "[htt
 		auto headers = S3RequestUtil::CreateHeaders(encryption_util, parsed_url, operation, S3RequestQuery(),
 		                                            auth_params, "20260730", "20260730T120000Z");
 		REQUIRE_FALSE(headers.HasHeader("x-amz-acl"));
+	}
+}
+
+TEST_CASE("S3 ACL option distinguishes authentication state", "[httpfs][s3][acl]") {
+	auto config = TestAuthConfig();
+	auto without_acl = ResolveTestAuth(config);
+	config.request_options.acl = "bucket-owner-full-control";
+	auto with_acl = ResolveTestAuth(config);
+	REQUIRE(with_acl == ResolveTestAuth(config));
+	REQUIRE_FALSE(with_acl == without_acl);
+}
+
+TEST_CASE("Configured x-amz-acl header is limited to operations that create the object", "[httpfs][s3][acl][headers]") {
+	::AESStateSSLFactory encryption_util;
+	auto parsed_url = ParseTestS3Url("s3://bucket/key", "storage.example.com", "path");
+	const HTTPConfiguredHeaders configured_headers {"httpfs-agent", {{"X-Amz-Acl", "bucket-owner-full-control"}}};
+	auto create_headers = [&](const S3AuthParams &auth, S3RequestOperation operation) {
+		return S3RequestUtil::CreateHeaders(encryption_util, parsed_url, operation, S3RequestQuery(), auth, "", "", "",
+		                                    "", "", configured_headers);
+	};
+
+	SECTION("the header is accepted for every authentication mode") {
+		auto signed_config = TestAuthConfig();
+		signed_config.credentials.region = "us-east-1";
+		signed_config.credentials.access_key_id = "key";
+		signed_config.credentials.secret_access_key = "secret";
+		auto bearer_config = TestAuthConfig(S3ProviderType::GCS);
+		bearer_config.credentials.oauth2_bearer_token = "token";
+		for (const auto &auth : {ResolveTestAuth(TestAuthConfig()), ResolveTestAuth(std::move(signed_config)),
+		                         ResolveTestAuth(std::move(bearer_config))}) {
+			REQUIRE(create_headers(auth, S3RequestOperation::PUT_OBJECT).GetHeaderValue("x-amz-acl") ==
+			        "bucket-owner-full-control");
+			REQUIRE(create_headers(auth, S3RequestOperation::CREATE_MULTIPART_UPLOAD).GetHeaderValue("x-amz-acl") ==
+			        "bucket-owner-full-control");
+			REQUIRE_FALSE(create_headers(auth, S3RequestOperation::GET_OBJECT).HasHeader("x-amz-acl"));
+			REQUIRE_FALSE(create_headers(auth, S3RequestOperation::UPLOAD_PART).HasHeader("x-amz-acl"));
+			REQUIRE_FALSE(create_headers(auth, S3RequestOperation::COMPLETE_MULTIPART_UPLOAD).HasHeader("x-amz-acl"));
+		}
+	}
+
+	SECTION("the header conflicts with the ACL option on every operation") {
+		auto config = TestAuthConfig();
+		config.request_options.acl = "private";
+		auto auth = ResolveTestAuth(std::move(config));
+		for (const auto operation : {S3RequestOperation::PUT_OBJECT, S3RequestOperation::GET_OBJECT}) {
+			REQUIRE_THROWS_WITH(create_headers(auth, operation),
+			                    Catch::Contains("conflicts with the ACL option of the secret"));
+		}
 	}
 }
 
