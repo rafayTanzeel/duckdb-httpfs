@@ -26,8 +26,8 @@ public:
 	static constexpr LogLevel LEVEL = LogLevel::LOG_INFO;
 };
 class HTTPLogger;
-class FileOpener;
-struct FileOpenerInfo;
+class Context;
+struct FileLookupInfo;
 class HTTPState;
 class HTTPFSUtil;
 class HTTPException;
@@ -59,29 +59,14 @@ public:
 
 public:
 	static constexpr bool DEFAULT_ENABLE_SERVER_CERT_VERIFICATION = false;
-	static constexpr uint64_t DEFAULT_HF_MAX_PER_PAGE = 0;
-	static constexpr bool DEFAULT_FORCE_DOWNLOAD = false;
-	//! When a GET streams its content through a content handler, the body of an error response (status 400 and up) is
-	//! not streamed but buffered for the error message. It is buffered up to this size and cut there: an error body
-	//! is read for what it says, which is at its start, and the content handler's own size limit cannot see it
-	static constexpr idx_t MAX_BUFFERED_ERROR_BODY = 65536;
-	static constexpr bool AUTO_FALLBACK_TO_FULL_DOWNLOAD = true;
 
 	//! Runtime parameters owned by HTTPFS; browser clients consume only the HTTPParams base.
-	bool force_download = DEFAULT_FORCE_DOWNLOAD;
-	bool auto_fallback_to_full_download = AUTO_FALLBACK_TO_FULL_DOWNLOAD;
 	bool enable_server_cert_verification = DEFAULT_ENABLE_SERVER_CERT_VERIFICATION;
 	bool enable_curl_server_cert_verification = true;
-	idx_t hf_max_per_page = DEFAULT_HF_MAX_PER_PAGE;
 	string ca_cert_file;
 	string bearer_token;
-	bool unsafe_disable_etag_checks {false};
-	bool s3_version_id_pinning {false};
-	//! Ignore response freshness when validation is disabled or legacy cache reuse is requested.
-	bool override_response_cache_policy {false};
 	shared_ptr<HTTPState> state;
 	string user_agent = {""};
-	idx_t force_download_threshold = 0;
 
 private:
 	friend class HTTPFSUtil;
@@ -100,19 +85,19 @@ public:
 	explicit HTTPFSUtil(optional_ptr<DatabaseInstance> db = nullptr);
 
 public:
-	unique_ptr<HTTPParams> InitializeParameters(optional_ptr<FileOpener> opener,
-	                                            optional_ptr<FileOpenerInfo> info) override;
+	unique_ptr<HTTPParams> InitializeParameters(Context &context, optional_ptr<FileLookupInfo> info) override;
 	//! Read HTTPFS settings without publishing a transport reuse domain.
-	static unique_ptr<HTTPFSParams> InitializeRawParameters(HTTPFSUtil &http_util, optional_ptr<FileOpener> opener,
-	                                                        optional_ptr<FileOpenerInfo> info);
+	static unique_ptr<HTTPFSParams> InitializeRawParameters(HTTPFSUtil &http_util, Context &context,
+	                                                        optional_ptr<FileLookupInfo> info);
 	unique_ptr<HTTPClient> InitializeClient(HTTPParams &http_params, const string &proto_host_port) override;
-	void LogRequest(BaseRequest &request, optional_ptr<HTTPResponse> response) override;
-	//! S3's 400 RequestTimeout is retryable; core only knows the generic statuses.
-	bool ShouldRetry(const BaseRequest &request, const HTTPResponse &response) override;
+	//! Log each retried attempt of a request at the HTTPFS info log level.
+	void PrepareAttempt(BaseRequest &request, idx_t attempt, idx_t max_attempts) override;
 	HTTPTransportReusePolicy GetTransportReusePolicy() const override;
 
-	static HTTPUtil &GetHTTPUtil(optional_ptr<FileOpener> opener);
+	static HTTPUtil &GetHTTPUtil(Context &context);
 	static const char *GetRequestMethod(RequestType request_type);
+	//! Report transport failures as IO errors with request context.
+	static void ThrowIfRequestError(const HTTPResponse &response, RequestType request_type, const string &display_url);
 	static HTTPException GetHTTPStatusError(const HTTPResponse &response, RequestType request_type,
 	                                        const string &operation, const string &display_url,
 	                                        const string &details = "");

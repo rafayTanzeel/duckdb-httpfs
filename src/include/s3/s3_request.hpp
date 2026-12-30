@@ -14,6 +14,7 @@ namespace duckdb {
 class ClientContext;
 class DatabaseInstance;
 class HTTPRetryBudget;
+class HTTPRetryDecision;
 class S3FileHandle;
 
 struct S3RefreshableHTTPParams {
@@ -92,7 +93,8 @@ private:
 
 struct S3RequestSnapshot : public HTTPRequestSnapshot {
 public:
-	S3RequestSnapshot(const HTTPFSParams &http_params, const S3AuthParams &auth_params_p, OpenFileInfo file_p,
+	S3RequestSnapshot(const HTTPFSParams &http_params, const HTTPFileOptions &file_options,
+	                  const S3AuthParams &auth_params_p, OpenFileInfo file_p,
 	                  weak_ptr<ClientContext> client_context_p = {}, bool credential_refresh_enabled_p = true,
 	                  bool region_redirected_p = false, idx_t credential_generation_p = 0,
 	                  optional<S3MultipartUploadPolicy> multipart_upload_policy_p = {});
@@ -104,6 +106,8 @@ public:
 	shared_ptr<S3RequestSnapshot> Copy() const;
 	//! A copy of this snapshot with different HTTP parameters, carrying every other field over
 	shared_ptr<S3RequestSnapshot> Copy(const HTTPFSParams &http_params) const;
+	//! A copy with the file options finalized during handle initialization.
+	shared_ptr<S3RequestSnapshot> Copy(const HTTPFSParams &http_params, const HTTPFileOptions &file_options) const;
 
 public:
 	static constexpr HTTPRequestSnapshotType TYPE = HTTPRequestSnapshotType::S3;
@@ -123,6 +127,10 @@ struct S3RequestContext {
 	string display_url;
 	//! Retries admitted for HTTP 429 or 503 responses.
 	idx_t throttled_retries = 0;
+	//! Outer S3 loop's stop reason, separate from the request loop's reason on HTTPResponse.
+	HTTPRetryStopReason retry_stop_reason = HTTPRetryStopReason::NONE;
+	//! Host whose quota was bound to the final request.
+	string proto_host_port;
 
 	const S3AuthParams &GetAuthParams() const {
 		D_ASSERT(captured.snapshot);
@@ -130,8 +138,7 @@ struct S3RequestContext {
 	}
 };
 
-struct S3RequestResult {
-	unique_ptr<HTTPResponse> response;
+struct S3RequestResult : public HTTPResultBase {
 	S3RequestContext context;
 };
 
@@ -162,13 +169,14 @@ public:
 	S3AuthParams auth_params;
 	unique_ptr<HTTPParams> http_params;
 	CapturedHTTPRequestSnapshot captured;
-	string http_url;
-	string display_url;
+	HTTPRequestTarget target;
 	HTTPHeaders headers;
 
 private:
 	//! Borrowed from the executor for this operation, including all reconstructed requests.
 	HTTPRetryBudget &retry_budget;
+	//! Captured from the request, not the diagnostic URL.
+	string proto_host_port;
 };
 
 struct S3RequestUtil {
@@ -183,8 +191,6 @@ struct S3RequestUtil {
 	static string GetPayloadHash(EncryptionUtil &encryption_util, const_data_ptr_t buffer, idx_t buffer_len);
 	static bool IsRequestTimeout(const HTTPResponse &response);
 	static bool IsRetryableReceivedResponse(const HTTPResponse &response);
-	//! Whether a raised request error carries a throttling status, matching core's throttled retry admission.
-	static bool IsThrottledError(const ErrorData &error);
 
 	static string ParseError(const string &error);
 	static HTTPException GetError(const S3AuthParams &s3_auth_params, const HTTPResponse &response,
@@ -195,7 +201,7 @@ struct S3RequestUtil {
 
 struct S3RequestExecutor {
 	//! Callbacks run synchronously and must not retain request data.
-	using RequestCallback = std::function<unique_ptr<HTTPResponse>(S3RequestData &)>;
+	using RequestCallback = std::function<HTTPResultBase(S3RequestData &)>;
 	using RegionRedirectCallback = std::function<void(const S3RequestData &, const string &, const string &)>;
 	using ReceivedResponseCallback =
 	    std::function<S3ReceivedResponseAction(const S3RequestData &, const HTTPResponse &)>;
@@ -208,10 +214,10 @@ struct S3RequestExecutor {
 	                                 const RequestCallback &request);
 
 	static bool SetSessionRegion(HTTPRequestSession &session, const string &correct_region, string &previous_region);
-	static bool CredentialRefreshEnabled(optional_ptr<FileOpener> opener);
-	static S3RefreshableHTTPParams ReadRefreshableHTTPParams(HTTPFSUtil &http_util, optional_ptr<FileOpener> opener,
+	static bool CredentialRefreshEnabled(Context &context);
+	static S3RefreshableHTTPParams ReadRefreshableHTTPParams(HTTPFSUtil &http_util, Context &context,
 	                                                         const OpenFileInfo &file);
-	static shared_ptr<HTTPRequestSession> CreateSession(optional_ptr<FileOpener> opener, const OpenFileInfo &file,
+	static shared_ptr<HTTPRequestSession> CreateSession(Context &context, const OpenFileInfo &file,
 	                                                    const S3AuthParams &auth_params);
 	static unique_ptr<HTTPResponse> SendSessionRequest(HTTPRequestSession &session, S3RequestData &request_data,
 	                                                   BaseRequest &request);
@@ -223,6 +229,9 @@ private:
 	using RefreshCallback = std::function<bool(const S3RequestData &)>;
 	using SetRegionCallback = std::function<void(const S3RequestData &, const string &)>;
 
+	static HTTPRetryDecision ProcessResponse(const S3RequestData &request_data, const HTTPResponse &response,
+	                                         const FreshConnectionCallback &fresh_connection,
+	                                         const ReceivedResponseCallback &response_callback);
 	static S3RequestResult Run(EncryptionUtil &encryption_util, HTTPRequestSession &session, const S3RequestSpec &spec,
 	                           const RequestCallback &request, const RefreshCallback &refresh_auth_params,
 	                           const SetRegionCallback &set_region, const FreshConnectionCallback &fresh_connection,

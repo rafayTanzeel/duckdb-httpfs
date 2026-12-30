@@ -7,6 +7,7 @@
 #include "create_secret_functions.hpp"
 #include "http/http_state.hpp"
 
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception/http_exception.hpp"
 #include "duckdb/common/hash_functions.hpp"
 #include "duckdb/common/helper.hpp"
@@ -16,7 +17,6 @@
 #include "duckdb/function/scalar/strftime_format.hpp"
 #include "duckdb/logging/file_system_logger.hpp"
 #include "duckdb/logging/logger.hpp"
-#include "duckdb/main/client_context_file_opener.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/settings.hpp"
@@ -391,7 +391,7 @@ static void VerifyCopySourceAccess(optional_ptr<DatabaseInstance> database, cons
 			continue;
 		}
 		auto source_path = S3Url::GetCopySourcePath(headers.GetHeaderValue(header_name), auth_params);
-		if (!database->config.CanAccessFile(source_path, FileType::FILE_TYPE_REGULAR)) {
+		if (!database->config.CanAccessFile(database->GetContext(), source_path, FileType::FILE_TYPE_REGULAR)) {
 			throw PermissionException(
 			    "Cannot access S3 copy source \"%s\" - file system operations are disabled by configuration",
 			    source_path);
@@ -459,22 +459,6 @@ static bool IsAuthRefreshErrorBody(const string &body) {
 	return error.code == "ExpiredToken" || error.code == "InvalidToken" || error.code == "TokenRefreshRequired";
 }
 
-static bool IsAuthRefreshStatus(const ErrorData &error) {
-	auto &extra_info = error.ExtraInfo();
-	auto entry = extra_info.find("status_code");
-	if (entry == extra_info.end()) {
-		return false;
-	}
-	if (entry->second == "401" || entry->second == "403") {
-		return true;
-	}
-	if (entry->second != "400") {
-		return false;
-	}
-	auto body_entry = extra_info.find("response_body");
-	return body_entry != extra_info.end() && IsAuthRefreshErrorBody(body_entry->second);
-}
-
 static bool IsAuthRefreshStatus(const HTTPResponse &response) {
 	if (response.status == HTTPStatusCode::Unauthorized_401 || response.status == HTTPStatusCode::Forbidden_403) {
 		return true;
@@ -482,11 +466,10 @@ static bool IsAuthRefreshStatus(const HTTPResponse &response) {
 	return response.status == HTTPStatusCode::BadRequest_400 && IsAuthRefreshErrorBody(response.body);
 }
 
-S3RefreshableHTTPParams S3RequestExecutor::ReadRefreshableHTTPParams(HTTPFSUtil &http_util,
-                                                                     optional_ptr<FileOpener> opener,
+S3RefreshableHTTPParams S3RequestExecutor::ReadRefreshableHTTPParams(HTTPFSUtil &http_util, Context &context,
                                                                      const OpenFileInfo &file) {
-	FileOpenerInfo info(file);
-	auto params = HTTPFSUtil::InitializeRawParameters(http_util, opener, info);
+	FileLookupInfo info(file);
+	auto params = HTTPFSUtil::InitializeRawParameters(http_util, context, info);
 	return S3RefreshableHTTPParams(*params);
 }
 
@@ -502,30 +485,26 @@ static bool TryRefreshS3SecretForPath(ClientContext &context, const string &path
 	return refreshed_secret;
 }
 
-bool S3RequestExecutor::CredentialRefreshEnabled(optional_ptr<FileOpener> opener) {
+bool S3RequestExecutor::CredentialRefreshEnabled(Context &context) {
 	Value value;
-	if (FileOpener::TryGetCurrentSetting(opener, "httpfs_enable_credential_refresh", value)) {
+	if (context.TryGetCurrentSetting("httpfs_enable_credential_refresh", value)) {
 		return value.GetValue<bool>();
 	}
 	return true;
 }
 
-static bool ReloadS3AuthMaterial(optional_ptr<FileOpener> opener, const OpenFileInfo &file, S3AuthParams &auth_params,
+static bool ReloadS3AuthMaterial(Context &context, const OpenFileInfo &file, S3AuthParams &auth_params,
                                  HTTPFSParams &http_params, bool preserve_region) {
-	if (!opener) {
-		return false;
-	}
-
 	auto previous_region = auth_params.GetCredentials().region;
-	FileOpenerInfo info(file);
+	FileLookupInfo info(file);
 	auto reloaded_auth_params =
-	    S3AuthResolver::Resolve(opener, info, S3AuthResolveOptions::ForRefresh(auth_params.GetURLParams()));
+	    S3AuthResolver::Resolve(context, info, S3AuthResolveOptions::ForRefresh(auth_params.GetURLParams()));
 	if (preserve_region && !previous_region.empty() &&
 	    reloaded_auth_params.GetCredentials().region != previous_region) {
 		reloaded_auth_params = reloaded_auth_params.WithRegion(std::move(previous_region));
 	}
 	auto reloaded_http_params =
-	    S3RequestExecutor::ReadRefreshableHTTPParams(http_params.http_util.Cast<HTTPFSUtil>(), opener, file);
+	    S3RequestExecutor::ReadRefreshableHTTPParams(http_params.http_util.Cast<HTTPFSUtil>(), context, file);
 
 	if (reloaded_auth_params == auth_params && reloaded_http_params == S3RefreshableHTTPParams(http_params)) {
 		return false;
@@ -536,35 +515,35 @@ static bool ReloadS3AuthMaterial(optional_ptr<FileOpener> opener, const OpenFile
 	return true;
 }
 
-static bool TryRefreshS3AuthMaterial(optional_ptr<ClientContext> context, optional_ptr<FileOpener> opener,
+static bool TryRefreshS3AuthMaterial(optional_ptr<ClientContext> client_context, Context &context,
                                      const OpenFileInfo &file, S3AuthParams &auth_params, HTTPFSParams &http_params,
                                      bool credential_refresh_enabled, bool preserve_region = false) {
 	if (!credential_refresh_enabled) {
 		return false;
 	}
-	if (!context) {
+	if (!client_context) {
 		return false;
 	}
-	if (ReloadS3AuthMaterial(opener, file, auth_params, http_params, preserve_region)) {
+	if (ReloadS3AuthMaterial(context, file, auth_params, http_params, preserve_region)) {
 		return true;
 	}
 
-	auto http_state = HTTPState::TryGetState(*context);
+	auto http_state = HTTPState::TryGetState(*client_context);
 	return http_state->RunCredentialRefresh([&]() {
-		if (ReloadS3AuthMaterial(opener, file, auth_params, http_params, preserve_region)) {
+		if (ReloadS3AuthMaterial(context, file, auth_params, http_params, preserve_region)) {
 			return true;
 		}
 		string secret_name;
 		if (file.extended_info && file.extended_info->TryGetSecretName(secret_name)) {
-			auto transaction = CatalogTransaction::GetSystemCatalogTransaction(*context);
-			auto secret = SecretManager::Get(*context).GetSecretByName(transaction, secret_name);
-			if (!secret || !CreateS3SecretFunctions::TryRefreshS3Secret(*context, *secret)) {
+			auto transaction = CatalogTransaction::GetSystemCatalogTransaction(*client_context);
+			auto secret = SecretManager::Get(*client_context).GetSecretByName(transaction, secret_name);
+			if (!secret || !CreateS3SecretFunctions::TryRefreshS3Secret(*client_context, *secret)) {
 				return false;
 			}
-		} else if (!TryRefreshS3SecretForPath(*context, file.path)) {
+		} else if (!TryRefreshS3SecretForPath(*client_context, file.path)) {
 			return false;
 		}
-		return ReloadS3AuthMaterial(opener, file, auth_params, http_params, preserve_region);
+		return ReloadS3AuthMaterial(context, file, auth_params, http_params, preserve_region);
 	});
 }
 
@@ -588,16 +567,16 @@ S3RequestData S3RequestExecutor::CreateRequestData(EncryptionUtil &encryption_ut
 		throw NotImplementedException("%s is only supported for reading",
 		                              S3Provider::GetVersionParameterName(version.GetType()));
 	}
-	result.display_url = S3Url::GetDisplayUrl(spec.url, result.auth_params);
+	result.target.display_url = S3Url::GetDisplayUrl(spec.url, result.auth_params);
 	auto query = spec.create_query ? spec.create_query(parsed_s3_url) : S3RequestQuery();
 	if (version.IsSet()) {
 		D_ASSERT(!spec.create_query);
 		query =
 		    S3RequestQuery({{result.auth_params.GetProvider().GetVersionQueryParameter(version), version.GetValue()}});
 	}
-	result.http_url = operation_info.target == S3RequestTarget::BUCKET
-	                      ? parsed_s3_url.GetBucketHTTPUrl(query.WireQuery())
-	                      : parsed_s3_url.GetHTTPUrl(query.WireQuery());
+	result.target.http_url = operation_info.target == S3RequestTarget::BUCKET
+	                             ? parsed_s3_url.GetBucketHTTPUrl(query.WireQuery())
+	                             : parsed_s3_url.GetHTTPUrl(query.WireQuery());
 	auto database = result.http_params->http_util.Cast<HTTPFSUtil>().TryGetDatabase();
 	result.headers = S3RequestUtil::CreateHeaders(
 	    encryption_util, parsed_s3_url, spec.operation, query, result.auth_params, "", "", spec.payload_hash,
@@ -638,25 +617,6 @@ static optional_idx GetRegionRedirect(const HTTPResponse &response, const S3Auth
 	return RegionRedirectFrom(header_region, response.body, auth_params, region_out);
 }
 
-static optional_idx GetRegionRedirect(const ErrorData &error, const S3AuthParams &auth_params, string &region_out) {
-	auto &extra_info = error.ExtraInfo();
-	auto entry = extra_info.find("status_code");
-	if (entry == extra_info.end() || (entry->second != "301" && entry->second != "400")) {
-		return {};
-	}
-	string header_region;
-	auto new_region = extra_info.find("header_x-amz-bucket-region");
-	if (new_region != extra_info.end()) {
-		header_region = new_region->second;
-	}
-	string body;
-	auto body_entry = extra_info.find("response_body");
-	if (body_entry != extra_info.end()) {
-		body = body_entry->second;
-	}
-	return RegionRedirectFrom(header_region, body, auth_params, region_out);
-}
-
 // Core's status-based retry can't catch this: the discriminator is only in the S3 error body.
 bool S3RequestUtil::IsRequestTimeout(const HTTPResponse &response) {
 	if (response.status != HTTPStatusCode::BadRequest_400 || response.body.empty()) {
@@ -680,23 +640,6 @@ bool S3RequestUtil::IsRetryableReceivedResponse(const HTTPResponse &response) {
 	}
 	return error.code == "InternalError" || error.code == "OperationAborted" || error.code == "SlowDown" ||
 	       error.code == "ServiceUnavailable" || error.code == "TooManyRequests" || error.code == "RequestTimeout";
-}
-
-bool S3RequestUtil::IsThrottledError(const ErrorData &error) {
-	auto &extra_info = error.ExtraInfo();
-	auto entry = extra_info.find("status_code");
-	return entry != extra_info.end() && (entry->second == "429" || entry->second == "503");
-}
-
-static bool IsS3RequestTimeoutError(const ErrorData &error) {
-	auto &extra_info = error.ExtraInfo();
-	auto status_entry = extra_info.find("status_code");
-	auto body_entry = extra_info.find("response_body");
-	if (status_entry == extra_info.end() || status_entry->second != "400" || body_entry == extra_info.end()) {
-		return false;
-	}
-	S3XMLError s3_error;
-	return S3XMLResponseParser::TryParseError(body_entry->second, s3_error) && s3_error.code == "RequestTimeout";
 }
 
 static bool ShouldRetryReceivedResponse(const S3RequestData &request_data, const HTTPResponse &response) {
@@ -747,73 +690,62 @@ static bool IsThrottledReceivedResponse(const S3RequestData &request_data, const
 	return HasThrottlingErrorCode(response);
 }
 
+HTTPRetryDecision S3RequestExecutor::ProcessResponse(const S3RequestData &request_data, const HTTPResponse &response,
+                                                     const FreshConnectionCallback &fresh_connection,
+                                                     const ReceivedResponseCallback &response_callback) {
+	D_ASSERT(!response.HasRequestError());
+	// Preserve throttling's retry allowance and backoff even if another check also requests a retry.
+	const bool throttled = IsThrottledReceivedResponse(request_data, response);
+	string retry_after;
+	if (throttled && response.HasHeader("Retry-After")) {
+		retry_after = response.GetHeaderValue("Retry-After");
+	}
+	bool should_retry = throttled || ShouldRetryReceivedResponse(request_data, response);
+	if (response_callback &&
+	    response_callback(request_data, response) == S3ReceivedResponseAction::RETRY_FRESH_CONNECTION) {
+		D_ASSERT(fresh_connection);
+		// Discard the suspect connection even if the budget cannot admit another attempt.
+		fresh_connection(request_data);
+		should_retry = true;
+	}
+	if (!should_retry) {
+		return HTTPRetryDecision::Finish();
+	}
+	return throttled ? HTTPRetryDecision::Throttled(retry_after) : HTTPRetryDecision::Retry();
+}
+
 S3RequestResult S3RequestExecutor::Run(EncryptionUtil &encryption_util, HTTPRequestSession &session,
                                        const S3RequestSpec &spec, const RequestCallback &request,
                                        const RefreshCallback &refresh_auth_params, const SetRegionCallback &set_region,
                                        const FreshConnectionCallback &fresh_connection,
                                        const ReceivedResponseCallback &response_callback) {
-	bool retried_auth_refresh = false;
-	bool retried_region = false;
 	HTTPRetryBudget retry_budget(session.Capture().snapshot->Params());
 	S3RequestResult result {};
-	retry_budget.Run([&]() {
-		// Only bounded auth/region corrections bypass transient retry admission.
-		for (;;) {
-			auto request_data = CreateRequestData(encryption_util, session.Capture(), spec, retry_budget);
-			try {
-				auto response = request(request_data);
-				auto received_response = response && !response->HasRequestError();
-				if (received_response && !retried_auth_refresh && IsAuthRefreshStatus(*response) &&
-				    refresh_auth_params(request_data)) {
-					retried_auth_refresh = true;
-					continue;
-				}
-				string correct_region;
-				if (received_response && !retried_region &&
-				    GetRegionRedirect(*response, request_data.auth_params, correct_region).IsValid()) {
-					set_region(request_data, correct_region);
-					retried_region = true;
-					continue;
-				}
-				// A throttled request gets core's throttled retries: more of them, backed off further, and counted as
-				// throttled. Checked first, as it holds for operations that are otherwise not sent again.
-				const bool throttled = received_response && IsThrottledReceivedResponse(request_data, *response);
-				string retry_after;
-				if (throttled && response->HasHeader("Retry-After")) {
-					retry_after = response->GetHeaderValue("Retry-After");
-				}
-				bool should_retry =
-				    throttled || (received_response && ShouldRetryReceivedResponse(request_data, *response));
-				if (received_response && response_callback &&
-				    response_callback(request_data, *response) == S3ReceivedResponseAction::RETRY_FRESH_CONNECTION) {
-					D_ASSERT(fresh_connection);
-					fresh_connection(request_data);
-					should_retry = true;
-				}
-				result = {std::move(response),
-				          S3RequestContext {request_data.operation, std::move(request_data.captured),
-				                            std::move(request_data.display_url)}};
-				if (!should_retry) {
-					return HTTPRetryDecision::Finish();
-				}
-				return throttled ? HTTPRetryDecision::Throttled(retry_after) : HTTPRetryDecision::Retry();
-			} catch (std::exception &ex) {
-				ErrorData error(ex);
-				if (!retried_auth_refresh && IsAuthRefreshStatus(error) && refresh_auth_params(request_data)) {
-					retried_auth_refresh = true;
-					continue;
-				}
-				string correct_region;
-				if (!retried_region && GetRegionRedirect(error, request_data.auth_params, correct_region).IsValid()) {
-					set_region(request_data, correct_region);
-					retried_region = true;
-					continue;
-				}
-				throw;
+	const auto stop_reason = retry_budget.Run([&]() {
+		auto request_data = CreateRequestData(encryption_util, session.Capture(), spec, retry_budget);
+		auto attempt = request(request_data);
+		auto &response = attempt.response;
+		auto decision = HTTPRetryDecision::Finish();
+		if (response && !response->HasRequestError()) {
+			string correct_region;
+			// Refresh first, it may change the endpoint and invalidate this response's region hint.
+			if (IsAuthRefreshStatus(*response) && refresh_auth_params(request_data)) {
+				decision = HTTPRetryDecision::Correction();
+			} else if (GetRegionRedirect(*response, request_data.auth_params, correct_region).IsValid()) {
+				set_region(request_data, correct_region);
+				decision = HTTPRetryDecision::Correction();
+			} else {
+				decision = ProcessResponse(request_data, *response, fresh_connection, response_callback);
 			}
 		}
+		// Keep the last attempt's outcome if the budget refuses another send.
+		result = {std::move(attempt), S3RequestContext {request_data.operation, std::move(request_data.captured),
+		                                                std::move(request_data.target.display_url)}};
+		result.context.proto_host_port = std::move(request_data.proto_host_port);
+		return decision;
 	});
 	result.context.throttled_retries = retry_budget.ThrottledRetries();
+	result.context.retry_stop_reason = stop_reason;
 	return result;
 }
 
@@ -828,15 +760,16 @@ bool S3RequestExecutor::TryRefreshSession(HTTPRequestSession &session, const S3R
 		return false;
 	}
 
-	auto context = current_snapshot.client_context.lock();
-	if (!context) {
+	auto client_context = current_snapshot.client_context.lock();
+	if (!client_context) {
 		return false;
 	}
-	ClientContextFileOpener opener(context->GetContext());
+	Context &context = client_context->GetContext();
 	auto refreshed_auth_params = current_snapshot.auth_params;
 	auto refreshed_http_params = current_snapshot.Params();
-	if (!TryRefreshS3AuthMaterial(context, opener, current_snapshot.file, refreshed_auth_params, refreshed_http_params,
-	                              current_snapshot.credential_refresh_enabled, current_snapshot.region_redirected)) {
+	if (!TryRefreshS3AuthMaterial(client_context, context, current_snapshot.file, refreshed_auth_params,
+	                              refreshed_http_params, current_snapshot.credential_refresh_enabled,
+	                              current_snapshot.region_redirected)) {
 		return session.Capture().snapshot->Cast<S3RequestSnapshot>().credential_generation !=
 		       failed_snapshot.credential_generation;
 	}
@@ -922,7 +855,7 @@ S3RequestResult S3RequestExecutor::RunHandle(EncryptionUtil &encryption_util, S3
 			        params.logger,
 			        "Read S3 file \"%s\" from incorrect region \"%s\" - retrying with updated region \"%s\".\n"
 			        "Consider setting the S3 region to this explicitly to avoid extra round-trips.",
-			        request_data.display_url, previous_region, correct_region);
+			        request_data.target.display_url, previous_region, correct_region);
 		    }
 	    },
 	    {});
@@ -936,19 +869,14 @@ unique_ptr<HTTPResponse> S3RequestExecutor::SendSessionRequest(HTTPRequestSessio
                                                                BaseRequest &request) {
 	D_ASSERT(&request.params == request_data.http_params.get());
 	request.retry_budget = request_data.retry_budget;
-	try {
-		auto response = session.Request(request);
-		auto request_timeout = response && S3RequestUtil::IsRequestTimeout(*response);
-		if (request_timeout) {
-			InvalidateSessionConnections(session);
-		}
-		return response;
-	} catch (std::exception &ex) {
-		if (IsS3RequestTimeoutError(ErrorData(ex))) {
-			InvalidateSessionConnections(session);
-		}
-		throw;
+	request_data.proto_host_port = request.proto_host_port;
+	// Return failures for S3 recovery and caller-side reporting.
+	request.error_policy = HTTPErrorPolicy::RETURN_ERRORS;
+	auto response = session.Request(request);
+	if (response && S3RequestUtil::IsRequestTimeout(*response)) {
+		InvalidateSessionConnections(session);
 	}
+	return response;
 }
 
 unique_ptr<HTTPResponse> S3RequestExecutor::SendHandleRequest(S3FileHandle &s3_handle, S3RequestData &request_data,
@@ -959,21 +887,30 @@ unique_ptr<HTTPResponse> S3RequestExecutor::SendHandleRequest(S3FileHandle &s3_h
 HTTPException S3RequestUtil::GetRequestError(const S3RequestData &request_data, const HTTPResponse &response) {
 	auto &operation_info = GetOperationInfo(request_data.operation);
 	return S3RequestUtil::GetError(request_data.auth_params, response, operation_info.request_type,
-	                               operation_info.description, request_data.display_url);
+	                               operation_info.description, request_data.target.display_url);
 }
 
 HTTPException S3RequestUtil::GetRequestError(const S3RequestContext &request_context, const HTTPResponse &response) {
 	auto &operation_info = GetOperationInfo(request_context.operation);
-	return S3RequestUtil::GetError(request_context.GetAuthParams(), response, operation_info.request_type,
-	                               operation_info.description, request_context.display_url);
+	auto error = S3RequestUtil::GetError(request_context.GetAuthParams(), response, operation_info.request_type,
+	                                     operation_info.description, request_context.display_url);
+	// Core already annotates inner quota refusals. Only add a note for an outer-only refusal.
+	if (request_context.retry_stop_reason == HTTPRetryStopReason::HOST_QUOTA &&
+	    response.retry_stop_reason != HTTPRetryStopReason::HOST_QUOTA) {
+		const ErrorData error_data(error);
+		auto note = StringUtil::Format(" (retry quota for '%s' exhausted: requests to this host keep failing)",
+		                               request_context.proto_host_port);
+		return HTTPException(error_data.ExtraInfo(), error_data.RawMessage() + note);
+	}
+	return error;
 }
 
-S3RequestSnapshot::S3RequestSnapshot(const HTTPFSParams &http_params, const S3AuthParams &auth_params_p,
-                                     OpenFileInfo file_p, weak_ptr<ClientContext> client_context_p,
-                                     bool credential_refresh_enabled_p, bool region_redirected_p,
-                                     idx_t credential_generation_p,
+S3RequestSnapshot::S3RequestSnapshot(const HTTPFSParams &http_params, const HTTPFileOptions &file_options,
+                                     const S3AuthParams &auth_params_p, OpenFileInfo file_p,
+                                     weak_ptr<ClientContext> client_context_p, bool credential_refresh_enabled_p,
+                                     bool region_redirected_p, idx_t credential_generation_p,
                                      optional<S3MultipartUploadPolicy> multipart_upload_policy_p)
-    : HTTPRequestSnapshot(http_params, TYPE), auth_params(auth_params_p), file(std::move(file_p)),
+    : HTTPRequestSnapshot(http_params, file_options, TYPE), auth_params(auth_params_p), file(std::move(file_p)),
       client_context(std::move(client_context_p)), credential_refresh_enabled(credential_refresh_enabled_p),
       region_redirected(region_redirected_p), credential_generation(credential_generation_p),
       multipart_upload_policy(std::move(multipart_upload_policy_p)) {
@@ -984,7 +921,12 @@ shared_ptr<S3RequestSnapshot> S3RequestSnapshot::Copy() const {
 }
 
 shared_ptr<S3RequestSnapshot> S3RequestSnapshot::Copy(const HTTPFSParams &http_params) const {
-	return make_shared_ptr<S3RequestSnapshot>(http_params, auth_params, file, client_context,
+	return Copy(http_params, FileOptions());
+}
+
+shared_ptr<S3RequestSnapshot> S3RequestSnapshot::Copy(const HTTPFSParams &http_params,
+                                                      const HTTPFileOptions &file_options) const {
+	return make_shared_ptr<S3RequestSnapshot>(http_params, file_options, auth_params, file, client_context,
 	                                          credential_refresh_enabled, region_redirected, credential_generation,
 	                                          multipart_upload_policy);
 }
@@ -1002,7 +944,7 @@ string S3RequestUtil::GetPayloadHash(EncryptionUtil &encryption_util, const_data
 }
 
 S3RequestResult S3FileSystem::PostRequest(HTTPRequestSession &session, S3RequestOperation operation, const string &url,
-                                          string &result, const_data_ptr_t buffer_in, idx_t buffer_in_len,
+                                          const_data_ptr_t buffer_in, idx_t buffer_in_len,
                                           const S3RequestQuery &query) {
 	if (S3RequestUtil::GetOperationInfo(operation).request_type != RequestType::POST_REQUEST) {
 		throw InternalException("S3 PostRequest requires a POST operation");
@@ -1013,13 +955,12 @@ S3RequestResult S3FileSystem::PostRequest(HTTPRequestSession &session, S3Request
 	    GetEncryptionUtil(), session,
 	    S3RequestSpec {url, operation, [&](const ParsedS3Url &) { return query; }, payload_hash, content_type, ""},
 	    [&](S3RequestData &request_data) {
-		    result.clear();
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    return RunPostRequest(request_data.http_url, request_data.headers, params, result, buffer_in, buffer_in_len,
-		                          [&](BaseRequest &request) {
-			                          request.try_request = true;
-			                          return S3RequestExecutor::SendSessionRequest(session, request_data, request);
-		                          });
+		    auto response = RunPostRequest(
+		        request_data.target, request_data.headers, params, buffer_in, buffer_in_len, [&](BaseRequest &request) {
+			        return S3RequestExecutor::SendSessionRequest(session, request_data, request);
+		        });
+		    return HTTPResultBase {std::move(response)};
 	    });
 }
 
@@ -1035,16 +976,17 @@ S3RequestResult S3FileSystem::PutRequest(HTTPRequestSession &session, S3RequestO
 	    S3RequestSpec {url, operation, [&](const ParsedS3Url &) { return query; }, payload_hash, content_type, ""},
 	    [&](S3RequestData &request_data) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    return RunPutRequest(request_data.http_url, request_data.headers, params, buffer_in, buffer_in_len,
-		                         content_type, [&](BaseRequest &request) {
-			                         request.try_request = true;
-			                         return S3RequestExecutor::SendSessionRequest(session, request_data, request);
-		                         });
+		    auto response =
+		        RunPutRequest(request_data.target, request_data.headers, params, buffer_in, buffer_in_len, content_type,
+		                      [&](BaseRequest &request) {
+			                      return S3RequestExecutor::SendSessionRequest(session, request_data, request);
+		                      });
+		    return HTTPResultBase {std::move(response)};
 	    });
 }
 
-void S3FileSystem::ValidateResponseVersion(HTTPFileHandle &handle, const HTTPReadConfig &read_config,
-                                           const HTTPResponse &response) {
+void S3FileSystem::ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRequestTarget &target,
+                                           const HTTPReadConfig &read_config, const HTTPResponse &response) {
 	optional_ptr<const string> expected;
 	if (read_config.object_version.GetType() == HTTPObjectVersionType::GCS_GENERATION) {
 		expected = &read_config.object_version.GetValue();
@@ -1052,7 +994,7 @@ void S3FileSystem::ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRea
 		expected = &read_config.condition.value;
 	}
 	if (!expected) {
-		HTTPFileSystem::ValidateResponseVersion(handle, read_config, response);
+		HTTPFileSystem::ValidateResponseVersion(handle, target, read_config, response);
 		return;
 	}
 	HTTPObjectVersion actual;
@@ -1068,81 +1010,87 @@ void S3FileSystem::ValidateResponseVersion(HTTPFileHandle &handle, const HTTPRea
 	    (actual.GetType() != HTTPObjectVersionType::GCS_GENERATION || actual.GetValue() != *expected)) {
 		EraseGlobalCacheEntry(handle.path);
 		throw HTTPException(response, "GCS generation on reading file \"%s\" was initially %s and now it returned %s",
-		                    handle.path, *expected, actual.GetValue());
+		                    target.display_url, *expected, actual.GetValue());
 	}
 }
 
-unique_ptr<HTTPResponse> S3FileSystem::HeadRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) {
-	auto &s3_handle = handle.Cast<S3FileHandle>();
-	return S3RequestExecutor::RunHandle(
-	           GetEncryptionUtil(), s3_handle,
-	           S3RequestSpec {s3_url, S3RequestOperation::HEAD_OBJECT, {}, "", "", "", s3_handle.requested_version},
-	           [&](S3RequestData &request_data) {
-		           auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		           return RunHeadRequest(
-		               request_data.http_url, request_data.headers, params, [&](BaseRequest &request) {
-			               return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
-		               });
-	           })
-	    .response;
+static HTTPRequestResult ToHTTPRequestResult(S3RequestResult result) {
+	HTTPResultBase &attempt = result;
+	return {std::move(attempt), std::move(result.context.captured), std::move(result.context.display_url),
+	        result.context.retry_stop_reason, std::move(result.context.proto_host_port)};
 }
 
-unique_ptr<HTTPResponse> S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
-                                                  const HTTPReadConfig &read_config, CachedFileDownload &download) {
+HTTPRequestResult S3FileSystem::HeadRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) {
+	auto &s3_handle = handle.Cast<S3FileHandle>();
+	auto result = S3RequestExecutor::RunHandle(
+	    GetEncryptionUtil(), s3_handle,
+	    S3RequestSpec {s3_url, S3RequestOperation::HEAD_OBJECT, {}, "", "", "", s3_handle.requested_version},
+	    [&](S3RequestData &request_data) {
+		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
+		    auto response =
+		        RunHeadRequest(request_data.target, request_data.headers, params, [&](BaseRequest &request) {
+			        return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
+		        });
+		    return HTTPResultBase {std::move(response)};
+	    });
+	return ToHTTPRequestResult(std::move(result));
+}
+
+HTTPException S3FileSystem::GetHTTPError(const HTTPRequestResult &result, RequestType request_type) {
+	D_ASSERT(request_type == RequestType::HEAD_REQUEST || request_type == RequestType::GET_REQUEST);
+	auto operation =
+	    request_type == RequestType::HEAD_REQUEST ? S3RequestOperation::HEAD_OBJECT : S3RequestOperation::GET_OBJECT;
+	S3RequestContext context {operation, result.captured, result.display_url};
+	context.retry_stop_reason = result.retry_stop_reason;
+	context.proto_host_port = result.proto_host_port;
+	return S3RequestUtil::GetRequestError(context, *result.response);
+}
+
+HTTPRequestResult S3FileSystem::GetRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
+                                           const HTTPReadConfig &read_config, CachedFileDownload &download) {
 	auto &s3_handle = handle.Cast<S3FileHandle>();
 	const S3RequestSpec spec {
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
-	return S3RequestExecutor::RunHandle(
-	           GetEncryptionUtil(), s3_handle, spec,
-	           [&](S3RequestData &request_data) {
-		           auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		           return RunGetRequest(
-		               s3_handle, request_data.http_url, request_data.headers, params, read_config, download,
-		               [&](const HTTPResponse &response) {
-			               return S3RequestUtil::GetRequestError(request_data, response);
-		               },
-		               [&](BaseRequest &request) {
-			               return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
-		               });
-	           })
-	    .response;
+	auto result = S3RequestExecutor::RunHandle(GetEncryptionUtil(), s3_handle, spec, [&](S3RequestData &request_data) {
+		auto &params = request_data.http_params->Cast<HTTPFSParams>();
+		auto response = RunGetRequest(s3_handle, request_data.target, request_data.headers, params, read_config,
+		                              download, [&](BaseRequest &request) {
+			                              return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
+		                              });
+		return HTTPResultBase {std::move(response)};
+	});
+	return ToHTTPRequestResult(std::move(result));
 }
 
-unique_ptr<HTTPResponse> S3FileSystem::GetRangeRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
-                                                       const HTTPReadConfig &read_config, idx_t file_offset,
-                                                       data_ptr_t buffer_out, idx_t buffer_out_len) {
+HTTPRequestResult S3FileSystem::GetRangeRequest(FileHandle &handle, string s3_url, HTTPHeaders header_map,
+                                                const HTTPReadConfig &read_config, idx_t file_offset,
+                                                data_ptr_t buffer_out, idx_t buffer_out_len) {
 	auto &s3_handle = handle.Cast<S3FileHandle>();
 	const S3RequestSpec spec {
 	    s3_url, S3RequestOperation::GET_OBJECT, {}, "", "", "", read_config.object_version, read_config.condition};
-	return S3RequestExecutor::RunHandle(GetEncryptionUtil(), s3_handle, spec,
-	                                    [&](S3RequestData &request_data) {
-		                                    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		                                    return RunGetRangeRequest(
-		                                        s3_handle, request_data.http_url, request_data.headers, params,
-		                                        read_config, file_offset, buffer_out, buffer_out_len,
-		                                        [&](const HTTPResponse &response) {
-			                                        return S3RequestUtil::GetRequestError(request_data, response);
-		                                        },
-		                                        [&](BaseRequest &request) {
-			                                        return S3RequestExecutor::SendHandleRequest(s3_handle, request_data,
-			                                                                                    request);
-		                                        });
-	                                    })
-	    .response;
+	auto result = S3RequestExecutor::RunHandle(GetEncryptionUtil(), s3_handle, spec, [&](S3RequestData &request_data) {
+		auto &params = request_data.http_params->Cast<HTTPFSParams>();
+		return RunGetRangeRequest(s3_handle, request_data.target, request_data.headers, params, read_config,
+		                          file_offset, buffer_out, buffer_out_len, [&](BaseRequest &request) {
+			                          return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
+		                          });
+	});
+	return ToHTTPRequestResult(std::move(result));
 }
 
 unique_ptr<HTTPResponse> S3FileSystem::DeleteRequest(FileHandle &handle, const string &s3_url, HTTPHeaders header_map) {
 	auto &s3_handle = handle.Cast<S3FileHandle>();
-	return S3RequestExecutor::RunHandle(GetEncryptionUtil(), s3_handle,
-	                                    S3RequestSpec {s3_url, S3RequestOperation::DELETE_OBJECT, {}, "", "", ""},
-	                                    [&](S3RequestData &request_data) {
-		                                    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		                                    return RunDeleteRequest(request_data.http_url, request_data.headers, params,
-		                                                            [&](BaseRequest &request) {
-			                                                            return S3RequestExecutor::SendHandleRequest(
-			                                                                s3_handle, request_data, request);
-		                                                            });
-	                                    })
+	return S3RequestExecutor::RunHandle(
+	           GetEncryptionUtil(), s3_handle,
+	           S3RequestSpec {s3_url, S3RequestOperation::DELETE_OBJECT, {}, "", "", ""},
+	           [&](S3RequestData &request_data) {
+		           auto &params = request_data.http_params->Cast<HTTPFSParams>();
+		           auto response =
+		               RunDeleteRequest(request_data.target, request_data.headers, params, [&](BaseRequest &request) {
+			               return S3RequestExecutor::SendHandleRequest(s3_handle, request_data, request);
+		               });
+		           return HTTPResultBase {std::move(response)};
+	           })
 	    .response;
 }
 
@@ -1156,9 +1104,11 @@ S3RequestResult S3FileSystem::DeleteRequest(HTTPRequestSession &session, S3Reque
 	    S3RequestSpec {s3_url, operation, [&](const ParsedS3Url &) { return query; }, "", "", ""},
 	    [&](S3RequestData &request_data) {
 		    auto &params = request_data.http_params->Cast<HTTPFSParams>();
-		    return RunDeleteRequest(request_data.http_url, request_data.headers, params, [&](BaseRequest &request) {
-			    return S3RequestExecutor::SendSessionRequest(session, request_data, request);
-		    });
+		    auto response =
+		        RunDeleteRequest(request_data.target, request_data.headers, params, [&](BaseRequest &request) {
+			        return S3RequestExecutor::SendSessionRequest(session, request_data, request);
+		        });
+		    return HTTPResultBase {std::move(response)};
 	    });
 }
 
@@ -1209,40 +1159,20 @@ HTTPException S3RequestUtil::GetError(const S3AuthParams &s3_auth_params, const 
 	return HTTPFSUtil::GetHTTPStatusError(response, request_type, operation, display_url, extra_text);
 }
 
-HTTPException S3FileSystem::GetHTTPError(FileHandle &handle, const HTTPResponse &response, RequestType request_type,
-                                         const string &url) {
-	auto &s3_handle = handle.Cast<S3FileHandle>();
-	auto captured = s3_handle.request_session->Capture();
-	auto &auth_params = captured.snapshot->Cast<S3RequestSnapshot>().auth_params;
-	const char *description = "sending a request to";
-	if (request_type == RequestType::HEAD_REQUEST) {
-		description = "checking";
-	} else if (request_type == RequestType::GET_REQUEST) {
-		description = "reading";
-	} else if (request_type == RequestType::PUT_REQUEST) {
-		description = "uploading to";
-	} else if (request_type == RequestType::DELETE_REQUEST) {
-		description = "deleting";
-	}
-	return S3RequestUtil::GetError(auth_params, response, request_type, description,
-	                               S3Url::GetDisplayUrl(url, auth_params));
-}
-
-shared_ptr<HTTPRequestSession> S3RequestExecutor::CreateSession(optional_ptr<FileOpener> opener,
-                                                                const OpenFileInfo &file,
+shared_ptr<HTTPRequestSession> S3RequestExecutor::CreateSession(Context &context, const OpenFileInfo &file,
                                                                 const S3AuthParams &auth_params) {
-	FileOpenerInfo info(file);
-	auto request_session = HTTPRequestSession::Create(opener, info);
+	FileLookupInfo info(file);
+	auto request_session = HTTPRequestSession::Create(context, info);
 	weak_ptr<ClientContext> weak_context;
-	auto context = Context::TryGetClientContext(FileOpener::TryGetContext(opener));
-	auto refresh_enabled = CredentialRefreshEnabled(opener);
-	if (context && refresh_enabled) {
-		weak_context = context->shared_from_this();
+	auto client_context = context.TryGetClientContext();
+	auto refresh_enabled = CredentialRefreshEnabled(context);
+	if (client_context && refresh_enabled) {
+		weak_context = client_context->shared_from_this();
 	}
 	auto captured = request_session->Capture();
-	request_session->TryPublish(captured.snapshot,
-	                            make_shared_ptr<S3RequestSnapshot>(captured.snapshot->Params(), auth_params, file,
-	                                                               std::move(weak_context), refresh_enabled));
+	request_session->TryPublish(captured.snapshot, make_shared_ptr<S3RequestSnapshot>(
+	                                                   captured.snapshot->Params(), captured.snapshot->FileOptions(),
+	                                                   auth_params, file, std::move(weak_context), refresh_enabled));
 	return request_session;
 }
 
